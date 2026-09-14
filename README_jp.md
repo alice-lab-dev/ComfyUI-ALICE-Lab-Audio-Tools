@@ -21,7 +21,7 @@ ComfyUI ALICE Lab Audio Toolsは、メディア範囲の選択、音声の編集
 | カテゴリ | ノード | 用途 |
 | --- | --- | --- |
 | Media | `Load Media Range (Upload)` | ローカルメディアをアップロードし、波形を見ながらA-B範囲を選んで`AUDIO`と`VIDEO`を出力します。 |
-| Media | `Load Media Range (Path)` | 絶対パスのメディアを開き、A-B範囲を選んで`AUDIO`と`VIDEO`を出力します。 |
+| Media | `Load Media Range (Path)` | 明示的に許可したサーバー上のmedia rootからコピーせずに開き、A-B範囲を`AUDIO`と`VIDEO`で出力します。 |
 | Media | `Media Range (URL)` | FFmpegが読めるHTTP(S)の直接メディアURLから指定区間だけを読み、`AUDIO`と`VIDEO`を出力します。 |
 | Media | `Media Range (Input)` | 上流の`AUDIO`または`VIDEO`をプレビューし、選択範囲を下流へ渡します。 |
 | Media | `Transcript Range Selector` | タイムスタンプ付き文字起こしから開始・終了セリフを選び、その時間範囲を出力します。 |
@@ -164,7 +164,11 @@ Media Range (Input).audio
 
 ### Load Media Range (Path) / Media Range (Input)
 
-Path版は絶対パスの対応ファイルをコピーせずに開きます。`media_path`はウィジェットへの直接入力・選択に加え、外部ノードの`STRING`出力から接続できます。接続中は外部`STRING`を優先し、保存済みのウィジェット値はフォールバックとして残します。実効パスが変わった場合、外部接続されていないA/Bは新しいファイルの全範囲へリセットします。`start_seconds` / `end_seconds`が外部接続されている場合はその指定を優先します。信頼できるComfyUIサーバーだけで使い、信頼できない利用者に無制限のサーバー側パスを公開しないでください。
+Path版は、明示的に許可したサーバーディレクトリ内の対応ファイルをコピーせずに開きます。ComfyUIを起動する前に、読取りを許可するディレクトリを`ALICE_LAB_MEDIA_ROOTS`へ設定してください。複数rootはLinux/macOSでは`:`、Windowsでは`;`で区切ります。Linux/macOSの例は`export ALICE_LAB_MEDIA_ROOTS="/mnt/media:/srv/archive"`、PowerShellの例は`$env:ALICE_LAB_MEDIA_ROOTS='D:\Media;E:\Archive'`です。未設定時はPathノードが安全側で無効になります。
+
+`media_path`は許可root内にある対応ファイルの絶対パスでなければなりません。canonical pathをsymlink解決後にも確認し、`..`、root外のパス、symlink経由のroot外脱出を拒否します。ウィジェットへの直接入力・選択に加え、外部ノードの`STRING`出力から接続できます。接続中は外部`STRING`を優先し、保存済みのウィジェット値はフォールバックとして残します。実効パスが変わった場合、外部接続されていないA/Bは新しいファイルの全範囲へリセットします。`start_seconds` / `end_seconds`が外部接続されている場合はその指定を優先します。
+
+Pathを入力・変更した後はworkflowを実行してください。backendで検証に成功した後だけ、波形・プレビューroute用の推測困難なopaque IDを発行します。これらのHTTP routeはfilesystem path自体を受け付けません。
 
 Input版は上流の`AUDIO`または`VIDEO`を1つだけ受けます。`start_seconds` / `end_seconds`は上流タイムライン上の粗い入力対象範囲を指定し、波形・プレビュー・A/Bはその範囲の先頭を0秒とするローカル時間で動作します。A/Bは入力範囲が変わっても有効なら維持され、範囲外になった場合だけclampまたは全範囲へresetされます。最終出力範囲は`start_seconds + A`から`start_seconds + B`です。初期値`end_seconds = 0`は上流入力全体、ローカル`B = 0`は粗い入力範囲全体を選択します。
 

@@ -21,7 +21,7 @@ ComfyUI ALICE Lab Audio Tools is a collection of custom nodes for selecting medi
 | Category | Node | Purpose |
 | --- | --- | --- |
 | Media | `Load Media Range (Upload)` | Load media from your local device, select an A-B range while viewing its waveform, and output the selected range as `AUDIO` and `VIDEO`. |
-| Media | `Load Media Range (Path)` | Open media directly from an absolute path, select an A-B range while viewing its waveform, and output the selected range as `AUDIO` and `VIDEO`. |
+| Media | `Load Media Range (Path)` | Open media without copying from an explicitly allowed server media root, then output an A-B range as `AUDIO` and `VIDEO`. |
 | Media | `Media Range (URL)` | Read only a selected interval from a direct FFmpeg-compatible HTTP(S) media URL and output it as `AUDIO` and `VIDEO`. |
 | Media | `Media Range (Input)` | Preview upstream `AUDIO` or `VIDEO`, select an A-B range from its waveform, and pass the selected range downstream. |
 | Media | `Transcript Range Selector` | Select start and end dialogue segments from timestamped transcript data and output their time range. |
@@ -190,13 +190,15 @@ Use the Path variant when the media exceeds the upload limit or when you do not 
 
 ### Load Media Range (Path)
 
-Opens media directly from an absolute path without uploading or copying it. You can select an A-B range while viewing the waveform, then output the selected range as `AUDIO` and `VIDEO`.
+Opens media directly from an explicitly allowed server directory without uploading or copying it. You can select an A-B range while viewing the waveform, then output the selected range as `AUDIO` and `VIDEO`.
 
-`media_path` must be an absolute path to a supported file. You can type or choose the path in the widget, or connect a path from another node's `STRING` output. A connected `STRING` takes precedence while leaving the saved widget value available as a fallback. When that effective path changes, unlinked A-B controls reset to the complete new file; explicitly linked `start_seconds` / `end_seconds` remain authoritative. The range controls and outputs are otherwise the same as the Upload variant.
+Before starting ComfyUI, set `ALICE_LAB_MEDIA_ROOTS` to the directories this node may read. Separate multiple roots with `:` on Linux/macOS or `;` on Windows. For example, use `export ALICE_LAB_MEDIA_ROOTS="/mnt/media:/srv/archive"` on Linux/macOS, or `$env:ALICE_LAB_MEDIA_ROOTS='D:\Media;E:\Archive'` in PowerShell. The Path node is disabled when this setting is absent.
+
+`media_path` must be an absolute path to a supported file contained by one of those roots. Canonical path containment is checked after symlink resolution; `..`, paths outside the roots, and symlink escapes are rejected. You can type or choose the path in the widget, or connect a path from another node's `STRING` output. A connected `STRING` takes precedence while leaving the saved widget value available as a fallback. When that effective path changes, unlinked A-B controls reset to the complete new file; explicitly linked `start_seconds` / `end_seconds` remain authoritative.
+
+Run the workflow after entering or changing a Path source. Only then does the backend validate it and issue an opaque, unguessable media ID for waveform and preview routes. Those HTTP routes never accept the filesystem path itself.
 
 The source is not copied into `ComfyUI/input`. The ComfyUI server process must have permission to read it.
-
-Use this node only on a trusted ComfyUI server. Do not expose unrestricted server-side paths to untrusted users.
 
 ### Media Range (Input)
 

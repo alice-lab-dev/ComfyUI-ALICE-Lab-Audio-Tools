@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+from importlib.machinery import SourceFileLoader
 import sys
 import types
 from pathlib import Path
@@ -53,13 +54,19 @@ def test_entrypoint_exports_mappings_when_loaded_directly(monkeypatch) -> None:
     monkeypatch.setitem(sys.modules, "src", source_package)
     monkeypatch.setitem(sys.modules, "src.nodes", nodes)
 
-    # Some Registry/Manager readers execute the entry point without package
-    # metadata.  Reproduce the documented ``__package__ == ""`` condition.
-    module = types.ModuleType("alice_lab_audio_tools_registry_entrypoint_test")
-    module.__file__ = str(ENTRYPOINT)
-    module.__package__ = ""
-    sys.modules[module.__name__] = module
-    exec(compile(ENTRYPOINT.read_text(encoding="utf-8"), str(ENTRYPOINT), "exec"), module.__dict__)
+    # A top-level import spec reproduces Registry/Manager file loading with an
+    # empty package name without dynamically evaluating source in this test.
+    name = "alice_lab_audio_tools_registry_entrypoint_test"
+    loader = SourceFileLoader(name, str(ENTRYPOINT))
+    spec = importlib.util.spec_from_loader(
+        name,
+        loader,
+        is_package=False,
+    )
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
 
     assert module.NODE_CLASS_MAPPINGS is MAPPINGS
     assert module.NODE_DISPLAY_NAME_MAPPINGS is DISPLAY_NAMES

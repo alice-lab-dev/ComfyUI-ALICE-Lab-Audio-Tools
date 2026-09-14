@@ -120,6 +120,29 @@ app.registerExtension({
                     normalizeFloatWidget(backing, 0);
                 }
             }
+            function synchronizeConfiguredPathRange(info) {
+                if (!isPathNode) return;
+                const namedValues = info?.widgets_values_named;
+                for (const [backing, name, fallback] of [
+                    [inputStartWidget, "start_seconds", 0],
+                    [inputEndWidget, "end_seconds", 86400],
+                ]) {
+                    if (!backing) continue;
+                    const restored = namedValues
+                        && Object.prototype.hasOwnProperty.call(namedValues, name)
+                        ? namedValues[name]
+                        : backing.value;
+                    const valueIsMissing = restored == null
+                        || (typeof restored === "string" && restored.trim() === "");
+                    const numeric = valueIsMissing ? Number.NaN : Number(restored);
+                    backing.value = Number.isFinite(numeric) ? numeric : fallback;
+                    // Workflow restoration assigns widget.value directly and
+                    // does not run callbacks. Path preview loading used to do
+                    // that incidentally; keep prompt state synchronized now
+                    // that raw filesystem paths cannot be previewed pre-run.
+                    backing.callback?.(backing.value);
+                }
+            }
             normalizeInputRangeWidgets();
             // All interaction state is scoped to this node instance so several
             // media-range nodes can coexist in one workflow independently.
@@ -171,10 +194,11 @@ app.registerExtension({
             let executedRange = null;
             let loadedSource = null;
             // When media_path is linked, the backing path widget retains its
-            // serialized fallback. Keep the last executed linked path separate
-            // so preview, waveform, and labels all use the effective STRING.
+            // serialized fallback. Browser routes receive only the opaque ID
+            // issued after the backend validates and executes the Path node.
             let executedPathSource = null;
-            const activeSource = () => isPathNode && executedPathSource
+            let executedPathDisplay = "";
+            const activeSource = () => isPathNode
                 ? executedPathSource
                 : mediaWidget?.value;
             const canvas = document.createElement("canvas");
@@ -215,8 +239,8 @@ app.registerExtension({
             const addButton = document.createElement("button");
             addButton.textContent = usesGeneratedPreview
                 ? "Run to refresh"
-                : isPathNode ? "Load Path" : "Add Media";
-            addButton.style.display = usesGeneratedPreview ? "none" : "";
+                : isPathNode ? "Run to load" : "Add Media";
+            addButton.style.display = usesGeneratedPreview || isPathNode ? "none" : "";
             const scaleLabel = document.createElement("label");
             scaleLabel.textContent = "Wave height";
             const scaleInput = document.createElement("input");
@@ -294,8 +318,9 @@ app.registerExtension({
             }
 
             chainCallback(node, "onResize", schedulePanelFit);
-            chainCallback(node, "onConfigure", function () {
+            chainCallback(node, "onConfigure", function (info) {
                 normalizeInputRangeWidgets();
+                synchronizeConfiguredPathRange(info);
                 schedulePanelFit();
             });
             node.setSize([Math.max(node.size[0], 680), Math.max(node.size[1], 610)]);
@@ -459,7 +484,7 @@ app.registerExtension({
                 const query = new URLSearchParams(
                     usesGeneratedPreview
                         ? { preview: filename }
-                        : isPathNode ? { path: filename } : { filename }
+                        : isPathNode ? { id: filename } : { filename }
                 );
                 let requestStart = viewStart + waveformOffset;
                 let requestEnd = viewEnd + waveformOffset;
@@ -516,13 +541,6 @@ app.registerExtension({
                 const filename = usesGeneratedPreview
                     ? generatedPayload?.filename
                     : activeSource();
-                if (!filename) {
-                    label.textContent = usesGeneratedPreview
-                        ? "Connect one AUDIO or VIDEO input, then Run"
-                        : isPathNode ? "Enter an absolute media path" : "Select media";
-                    if (isUrlNode) label.textContent = "Enter or connect a direct media URL, then Run";
-                    return;
-                }
                 // Fully detach the previous resource. Merely removing `src`
                 // leaves Chromium free to keep playing its decoded audio.
                 rangePlayback = false;
@@ -534,6 +552,19 @@ app.registerExtension({
                     media.removeAttribute("src");
                     media.load();
                 }
+                if (!filename) {
+                    label.textContent = usesGeneratedPreview
+                        ? "Connect one AUDIO or VIDEO input, then Run"
+                        : isPathNode
+                            ? "Enter a path inside ALICE_LAB_MEDIA_ROOTS, then Run"
+                            : "Select media";
+                    if (isUrlNode) label.textContent = "Enter or connect a direct media URL, then Run";
+                    duration = 0;
+                    peaks = [];
+                    waveformStart = waveformEnd = 0;
+                    draw();
+                    return;
+                }
                 peaks = [];
                 waveformStart = waveformEnd = 0;
                 draw();
@@ -542,7 +573,7 @@ app.registerExtension({
                     const query = new URLSearchParams(
                         usesGeneratedPreview
                             ? { preview: filename }
-                            : isPathNode ? { path: filename } : { filename }
+                            : isPathNode ? { id: filename } : { filename }
                     );
                     let info;
                     if (usesGeneratedPreview) {
@@ -596,7 +627,7 @@ app.registerExtension({
                         : isUrlNode
                             ? `${info.display_source || "Remote media"} · ` +
                                 `${formatTime(Number(info.start))}–${formatTime(Number(info.end))}`
-                        : filename;
+                        : isPathNode ? executedPathDisplay || "Allowed media" : filename;
                     if (info.has_video) {
                         video.style.display = "block";
                         audio.style.display = "none";
@@ -962,9 +993,8 @@ app.registerExtension({
                 draw();
             });
             addButton.addEventListener("click", () => {
-                if (usesGeneratedPreview) return;
-                if (isPathNode) loadMedia();
-                else fileInput.click();
+                if (usesGeneratedPreview || isPathNode) return;
+                fileInput.click();
             });
             fileInput.addEventListener("change", async () => {
                 if (isPathNode || usesGeneratedPreview) return;
@@ -1047,9 +1077,13 @@ app.registerExtension({
             }
             if (mediaWidget && !isUrlNode) {
                 chainCallback(mediaWidget, "callback", function () {
-                    // A manual/path-browser edit becomes the effective source
-                    // until a connected STRING is executed again.
-                    if (isPathNode) executedPathSource = null;
+                    // A Path edit invalidates the previous capability. The new
+                    // filesystem value is never sent to an HTTP route; Run is
+                    // required so the backend can validate and register it.
+                    if (isPathNode) {
+                        executedPathSource = null;
+                        executedPathDisplay = "";
+                    }
                     loadMedia();
                 });
             }
@@ -1073,18 +1107,11 @@ app.registerExtension({
                             end,
                         };
                         if (isPathNode && executedRange.source) {
-                            const previousSource = loadedSource
-                                ?? String(mediaWidget?.value ?? "");
-                            const pathChanged = executedRange.source !== previousSource;
-                            const rangeIsLinked = ["start_seconds", "end_seconds"].some(
-                                (name) => node.inputs?.find((input) => input.name === name)?.link != null
-                            );
                             executedPathSource = executedRange.source;
-                            // A connected path can change without firing the
-                            // fallback widget callback. A/B belong to the old
-                            // file in that case, so load the new file's complete
-                            // range. Preserve explicit linked start/end values.
-                            if (pathChanged && !rangeIsLinked) executedRange = null;
+                            executedPathDisplay = String(payload?.display_source || "Allowed media");
+                            // The backend already resets unlinked A/B values
+                            // when a connected Path changes. Use only its
+                            // validated result and opaque source capability.
                             loadMedia();
                             return;
                         }
@@ -1130,6 +1157,11 @@ app.registerExtension({
                 });
                 setTimeout(() => {
                     label.textContent = "Enter or connect a direct media URL, then Run";
+                    syncLabel();
+                }, 0);
+            } else if (isPathNode) {
+                setTimeout(() => {
+                    label.textContent = "Enter a path inside ALICE_LAB_MEDIA_ROOTS, then Run";
                     syncLabel();
                 }, 0);
             } else {

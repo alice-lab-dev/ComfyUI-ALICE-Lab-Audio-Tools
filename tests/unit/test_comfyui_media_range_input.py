@@ -167,5 +167,5 @@ def test_legacy_input_widget_layout_is_normalized_after_configuration() -> None:
     assert "inputEndWidget," in source
     assert "aWidget," in source
     assert "bWidget," in source
-    assert 'chainCallback(node, "onConfigure", function () {' in source
+    assert 'chainCallback(node, "onConfigure", function (info) {' in source
     assert "normalizeInputRangeWidgets();" in source

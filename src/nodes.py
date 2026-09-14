@@ -46,6 +46,14 @@ from .media_range_url import (
     remote_input_args,
     validate_media_url,
 )
+from .media_access import (
+    ALLOWED_MEDIA_ROOTS_ENV,
+    OpaqueMediaSourceRegistry,
+    prompt_input_is_linked as _prompt_input_is_linked,
+    request_media_selector,
+    resolve_allowed_media_path,
+    resolve_input_media_path,
+)
 from .mixer import AliceLabAudioMixer
 from .video_audio_replace import AliceLabReplaceVideoAudio, _write_audio_wave
 from .video_encoding import VIDEO_ENCODER_CHOICES, video_encoder_args
@@ -64,6 +72,7 @@ MEDIA_EXTENSIONS = {
 
 
 _input_preview_sources: dict[str, Path] = {}
+_external_media_sources = OpaqueMediaSourceRegistry(max_entries=128)
 
 
 def _input_preview_name(key: str, path: Path) -> str:
@@ -88,35 +97,28 @@ def _media_files() -> list[str]:
 
 
 def _resolve_input(filename: str) -> Path:
-    """Validate a client filename and resolve it to a supported input file.
-
-    The containment check is deliberately performed before resolving symlinks.
-    This permits media libraries explicitly linked into ``ComfyUI/input`` while
-    still rejecting absolute paths and ``..`` traversal supplied by a client.
-    """
-    if not filename or Path(filename).is_absolute():
-        raise ValueError(f"Invalid ComfyUI input file: {filename}")
-    input_root = Path(folder_paths.get_input_directory()).resolve()
-    input_entry = input_root / filename
-    try:
-        input_entry.absolute().relative_to(input_root)
-    except ValueError as error:
-        raise ValueError("Load Media Range (Upload) only accepts files inside ComfyUI/input") from error
-    path = input_entry.resolve()
-    if not path.is_file() or path.suffix.lower() not in MEDIA_EXTENSIONS:
-        raise ValueError(f"Unsupported media file: {filename}")
-    return path
+    """Resolve only supported files contained by ComfyUI/input."""
+    return resolve_input_media_path(
+        filename,
+        folder_paths.get_input_directory(),
+        MEDIA_EXTENSIONS,
+    )
 
 
 def _resolve_external(filename: str) -> Path:
-    """Resolve an absolute media path for the explicit Path variant of the node."""
-    path = Path(filename).expanduser()
-    if not filename or not path.is_absolute():
-        raise ValueError("Load Media Range (Path) requires an absolute path")
-    path = path.resolve()
-    if not path.is_file() or path.suffix.lower() not in MEDIA_EXTENSIONS:
-        raise ValueError(f"Unsupported media file: {filename}")
-    return path
+    """Resolve a Path-node source only inside server-configured media roots."""
+    return resolve_allowed_media_path(filename, MEDIA_EXTENSIONS)
+
+
+def _register_external_media(path: Path) -> str:
+    """Return an opaque browser capability for one already validated Path source."""
+    return _external_media_sources.register(path)
+
+
+def _resolve_external_media_id(source_id: str) -> Path:
+    """Resolve an opaque capability and re-check the configured-root boundary."""
+    path = _external_media_sources.resolve(source_id)
+    return _resolve_external(str(path))
 
 
 def _resolve_preview_media(filename: str) -> Path:
@@ -127,36 +129,19 @@ def _resolve_preview_media(filename: str) -> Path:
     if Path(name).suffix.lower() not in {".mp4", ".wav"}:
         raise ValueError("Unsupported Media Range input preview")
     path = _input_preview_sources.get(name)
-    if path is None:
-        path = Path(folder_paths.get_temp_directory()) / name
-    if not path.is_file():
+    if path is None or not path.is_file():
         raise ValueError("Media Range input preview expired; run the node again")
     return path
 
 
 def _resolve_request_media(request) -> Path:
-    """Resolve either an input-relative filename or an explicit Path-node source."""
-    preview = request.rel_url.query.get("preview")
-    if preview is not None:
-        return _resolve_preview_media(preview)
-    external = request.rel_url.query.get("path")
-    if external is not None:
-        return _resolve_external(external)
-    return _resolve_input(request.rel_url.query.get("filename", ""))
-
-
-def _prompt_input_is_linked(prompt, unique_id, input_name: str) -> bool:
-    """Return whether one input of this node is supplied by an upstream link."""
-    if not isinstance(prompt, dict) or unique_id is None:
-        return False
-    node = prompt.get(str(unique_id), prompt.get(unique_id))
-    if not isinstance(node, dict):
-        return False
-    inputs = node.get("inputs")
-    if not isinstance(inputs, dict):
-        return False
-    value = inputs.get(input_name)
-    return isinstance(value, (list, tuple)) and len(value) == 2
+    """Resolve a safe input name, server preview name, or opaque Path source ID."""
+    selector, value = request_media_selector(request.rel_url.query)
+    if selector == "id":
+        return _resolve_external_media_id(value)
+    if selector == "preview":
+        return _resolve_preview_media(value)
+    return _resolve_input(value)
 
 
 def _probe(
@@ -276,20 +261,50 @@ def _waveform_detail(
 
 def _extract_audio(path: Path, start_seconds: float, end_seconds: float) -> dict:
     """Decode an A-B range into ComfyUI's batched AUDIO tensor representation."""
-    duration = end_seconds - start_seconds
+    try:
+        start = float(start_seconds)
+        end = float(end_seconds)
+    except (TypeError, ValueError) as error:
+        raise ValueError("Audio range start and end must be finite numbers") from error
+    if not math.isfinite(start) or not math.isfinite(end):
+        raise ValueError("Audio range start and end must be finite numbers")
+    duration = end - start
+    if duration <= 0:
+        raise ValueError("Audio range end must be later than start")
+    formatted_duration = f"{duration:.6f}"
+    if float(formatted_duration) <= 0:
+        raise ValueError(
+            f"Audio range is too short to decode: start={start!r}, end={end!r}"
+        )
     completed = subprocess.run(
         [
             resolve_media_tool("ffmpeg"), "-hide_banner", "-loglevel", "error",
-            "-nostdin", "-ss", f"{start_seconds:.6f}", "-i", str(path),
-            "-t", f"{duration:.6f}", "-vn", "-ac", "2", "-ar", "44100",
+            "-nostdin", "-ss", f"{start:.6f}", "-i", str(path),
+            "-t", formatted_duration, "-vn", "-ac", "2", "-ar", "44100",
             "-f", "f32le", "pipe:1",
         ],
-        check=True,
         capture_output=True,
     )
+    stderr = completed.stderr.decode("utf-8", errors="replace").strip()
+    if completed.returncode != 0:
+        detail = stderr or "FFmpeg returned no diagnostic output"
+        raise ValueError(
+            f"FFmpeg audio decode failed for {path} "
+            f"(start={start:.6f}, end={end:.6f}, exit={completed.returncode}): {detail}"
+        )
+    if not completed.stdout:
+        detail = f" FFmpeg: {stderr}" if stderr else ""
+        raise ValueError(
+            f"FFmpeg produced no audio for {path} "
+            f"(start={start:.6f}, end={end:.6f}). "
+            f"The selected interval may contain no decodable audio.{detail}"
+        )
+    if len(completed.stdout) % (2 * 4) != 0:
+        raise ValueError(
+            "FFmpeg returned an incomplete stereo float32 audio frame "
+            f"({len(completed.stdout)} bytes)"
+        )
     audio = torch.frombuffer(bytearray(completed.stdout), dtype=torch.float32)
-    if audio.numel() == 0:
-        raise ValueError("No audio was decoded from the selected range")
     waveform = audio.reshape((-1, 2)).transpose(0, 1).unsqueeze(0)
     return {"waveform": waveform, "sample_rate": 44100}
 
@@ -501,7 +516,7 @@ class AliceLabMediaRange:
 
 
 class AliceLabMediaRangePath(AliceLabMediaRange):
-    """Media Range variant that reads a large source directly by absolute path."""
+    """Media Range variant limited to explicitly configured server media roots."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -513,8 +528,9 @@ class AliceLabMediaRangePath(AliceLabMediaRange):
                         "default": "",
                         "placeholder": "/path/to/audio-or-video.mp4",
                         "tooltip": (
-                            "Enter an absolute path or connect a STRING output. "
-                            "A connected value takes precedence over this widget."
+                            "Enter an absolute path inside a root configured through "
+                            f"{ALLOWED_MEDIA_ROOTS_ENV} before ComfyUI starts. "
+                            "A connected STRING takes precedence over this widget."
                         ),
                         # Video Helper Suite upgrades STRING widgets carrying
                         # this metadata to its server-side path browser. Without
@@ -531,7 +547,7 @@ class AliceLabMediaRangePath(AliceLabMediaRange):
                 ),
                 "end_seconds": (
                     "FLOAT",
-                    {"default": 10.0, "min": 0.001, "max": 86400.0, "step": 0.001},
+                    {"default": 86400.0, "min": 0.001, "max": 86400.0, "step": 0.001},
                 ),
             },
             "hidden": {
@@ -540,7 +556,10 @@ class AliceLabMediaRangePath(AliceLabMediaRange):
             },
         }
 
-    DESCRIPTION = "Select a range from media at an absolute path without copying it."
+    DESCRIPTION = (
+        "Select a range without copying from a path inside an explicitly allowed "
+        f"{ALLOWED_MEDIA_ROOTS_ENV} root."
+    )
 
     def extract(
         self,
@@ -569,10 +588,16 @@ class AliceLabMediaRangePath(AliceLabMediaRange):
             reset_range=reset_range,
         )
         self._last_media_path = path
+        source_id = _register_external_media(path)
         return {
             "ui": {
                 "alice_lab_media_range": [
-                    json.dumps(range_ui_payload(str(path), result[1], result[2]))
+                    json.dumps(
+                        {
+                            **range_ui_payload(source_id, result[1], result[2]),
+                            "display_source": path.name,
+                        }
+                    )
                 ]
             },
             "result": result,
@@ -1047,7 +1072,7 @@ async def waveform(request):
 
 @server.PromptServer.instance.routes.get("/alice_lab_audio_tools/source")
 async def source(request):
-    """Serve validated input media directly for browser-native audio playback."""
+    """Serve an input file, trusted preview, or opaque Path capability for playback."""
     try:
         path = _resolve_request_media(request)
         return web.FileResponse(path=path)
